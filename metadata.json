@@ -1,0 +1,8 @@
+{
+  "name": "The Ascended",
+  "description": "Dark fantasy 2D card-battle RPG with an Astral Coliseum Arena, Shadow Arsenal, and Shadow Extraction.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
