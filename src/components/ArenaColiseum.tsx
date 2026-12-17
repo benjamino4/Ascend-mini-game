@@ -1,22 +1,17 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   acceptPartnerOffer,
-  advanceAfterClash,
   assignCardToRole,
   canEndPhase,
   completeAriseExtraction,
   createInitialColiseumState,
   doesCardMatchRole,
-  endPlanningPhase,
   getLeaderRoleBanner,
   getNativeRoleSlot,
   getPlayerSkillMonarchLevel,
   hasSovereignsEchoEquipped,
   isCardAssignedToSlot,
   offerPartnerCard,
-  resolveClaimLeadershipClash,
-  resolveFormationClash,
-  resolvePreMatchCoinFlip,
   ROLE_SLOTS,
   sendStrategyPing,
   STRATEGY_PINGS,
@@ -31,13 +26,20 @@ import {
   type TriggeredEffectBadge,
 } from '../arenaEngine';
 import {
-  applyColiseumOutcome,
-  completeFinalTrial,
-  extractAndEquipShadow,
   getRankTierInfo,
   type ArenaMode,
   type PlayerState,
 } from '../gameState';
+import {
+  assignServerBattleSlots,
+  createServer2v2Lobby,
+  endServerBattlePhase,
+  joinServer2v2Lobby,
+  resolveServer2v2LeaderCoin,
+  sendServer2v2Action,
+  startServerBattle,
+  updateServerDeckSlot,
+} from '../apiClient';
 import {
   ArenaHiddenCardBackSvg,
   ChannelEyeIcon,
@@ -645,9 +647,6 @@ export const ArenaColiseum: React.FC<ArenaColiseumProps> = ({
 }) => {
   const shadowMonarchLevel = getPlayerSkillMonarchLevel(player);
   const sovereignsEchoEquipped = hasSovereignsEchoEquipped(player);
-  const existingShadowSourceIds = player.deck
-    .filter((c) => c.rarity === 'SHADOW')
-    .map((c) => c.sourceCardId ?? c.id.replace(/^shadow-/, ''));
   const [duel, setDuel] = useState<ColiseumDuelState>(() =>
     createInitialColiseumState(player.selectedStance, player.deck, {
       shadowMonarchLevel,
@@ -658,6 +657,7 @@ export const ArenaColiseum: React.FC<ArenaColiseumProps> = ({
       isFinalTrial,
     }),
   );
+  const [initializingBattle, setInitializingBattle] = useState<boolean>(true);
   const [secondsLeft, setSecondsLeft] = useState<number>(
     mode === '2v2' ? PRE_MATCH_SECONDS : TURN_TIMER_SECONDS,
   );
@@ -670,9 +670,77 @@ export const ArenaColiseum: React.FC<ArenaColiseumProps> = ({
   const [activeHandTab, setActiveHandTab] = useState<'PLAYER' | 'PARTNER'>('PLAYER');
   const outcomeAppliedRef = useRef(false);
   const coinTimersRef = useRef<number[]>([]);
+  const duelRef = useRef(duel);
+  duelRef.current = duel;
+
+  const serverSessionRef = useRef<{
+    battleId: string;
+    seed: string;
+    nonce: string;
+    lobbyId?: string;
+  } | null>(null);
+  const pendingTurnRef = useRef<{
+    clashedDuel: ColiseumDuelState;
+    nextDuel: ColiseumDuelState;
+    serverPlayer: PlayerState;
+    rewardsBlocked: boolean;
+  } | null>(null);
+  const battleEpochRef = useRef(0);
+  const battleReadyPromiseRef = useRef<Promise<void>>(Promise.resolve());
+  const assignQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const submittingPhaseRef = useRef(false);
 
   const is2v2 = duel.mode === '2v2';
   const coinFlipping = coinPhase !== 'IDLE';
+
+  const startServerSession = (epoch: number) => {
+    setInitializingBattle(true);
+    serverSessionRef.current = null;
+    pendingTurnRef.current = null;
+    submittingPhaseRef.current = false;
+    assignQueueRef.current = Promise.resolve();
+
+    const readyPromise = (async () => {
+      try {
+        const res =
+          mode === '2v2'
+            ? await createServer2v2Lobby({ fromScenario }).then((created) =>
+                created.lobbyId
+                  ? joinServer2v2Lobby({ lobbyId: created.lobbyId })
+                  : created,
+              )
+            : await startServerBattle({ mode: '1v1', fromScenario, isFinalTrial });
+
+        if (battleEpochRef.current !== epoch) return;
+        serverSessionRef.current = {
+          battleId: res.battleId,
+          seed: res.seed,
+          nonce: res.nonce,
+          lobbyId: res.lobbyId,
+        };
+        setDuel(res.duel);
+      } catch (err) {
+        if (battleEpochRef.current === epoch) {
+          onNotice(err instanceof Error ? err.message : 'Unable to start server battle.');
+        }
+      } finally {
+        if (battleEpochRef.current === epoch) {
+          setInitializingBattle(false);
+        }
+      }
+    })();
+
+    battleReadyPromiseRef.current = readyPromise;
+  };
+
+  useEffect(() => {
+    const epoch = battleEpochRef.current + 1;
+    battleEpochRef.current = epoch;
+    startServerSession(epoch);
+    return () => {
+      battleEpochRef.current += 1;
+    };
+  }, [mode, fromScenario, isFinalTrial]);
 
   const clearCoinTimers = () => {
     coinTimersRef.current.forEach((id) => window.clearTimeout(id));
@@ -694,9 +762,100 @@ export const ArenaColiseum: React.FC<ArenaColiseumProps> = ({
     return () => window.removeEventListener('keydown', handleKey);
   }, [onClose, graveyardModalSide]);
 
+  const enqueueSlotsSync = (slots: Partial<Record<RoleSlot, string | null>>) => {
+    assignQueueRef.current = assignQueueRef.current
+      .then(async () => {
+        await battleReadyPromiseRef.current;
+        const session = serverSessionRef.current;
+        if (!session || duelRef.current.phase !== 'PLANNING') return;
+        await assignServerBattleSlots({
+          battleId: session.battleId,
+          slots,
+        });
+      })
+      .catch(() => {});
+  };
+
+  const resolvePreMatchWithServer = async (
+    method: 'COIN_FLIP' | 'AUTO_CHOOSE' | 'CLAIM_CLASH',
+    call?: CoinFace,
+  ) => {
+    await battleReadyPromiseRef.current;
+    const session = serverSessionRef.current;
+    if (!session) throw new Error('Battle session not initialized.');
+    return resolveServer2v2LeaderCoin({
+      battleId: session.battleId,
+      method,
+      call,
+    });
+  };
+
+  const submitEndPhaseToServer = async (timeoutAutoAssign: boolean) => {
+    if (submittingPhaseRef.current) return;
+    submittingPhaseRef.current = true;
+    const epoch = battleEpochRef.current;
+    try {
+      await battleReadyPromiseRef.current;
+      await assignQueueRef.current.catch(() => {});
+      if (battleEpochRef.current !== epoch) return;
+
+      const cur = duelRef.current;
+      const session = serverSessionRef.current;
+      if (!session || cur.phase !== 'PLANNING') return;
+
+      const slotsPayload: Partial<Record<RoleSlot, string | null>> = {
+        WARRIOR: cur.playerSlots.WARRIOR?.id ?? null,
+        SENTINEL: cur.playerSlots.SENTINEL?.id ?? null,
+        MAGE: cur.playerSlots.MAGE?.id ?? null,
+      };
+
+      const res = await endServerBattlePhase({
+        battleId: session.battleId,
+        turn: cur.turn,
+        slots: slotsPayload,
+        playerHp: cur.playerHp,
+        opponentHp: cur.opponentHp,
+        seed: session.seed,
+        nonce: session.nonce,
+        timeoutAutoAssign,
+      });
+      if (battleEpochRef.current !== epoch) return;
+
+      pendingTurnRef.current = {
+        clashedDuel: res.clashedDuel,
+        nextDuel: res.nextDuel,
+        serverPlayer: res.player,
+        rewardsBlocked: res.rewardsBlocked,
+      };
+
+      const revealedPlayerForm = res.clashedDuel.lastClash?.playerFormation ?? null;
+      const revealedOppForm = res.clashedDuel.lastClash?.opponentFormation ?? null;
+      const deployedIds = new Set(
+        revealedPlayerForm ? ROLE_SLOTS.map((r) => revealedPlayerForm[r].id) : [],
+      );
+
+      setDuel((prev) => ({
+        ...prev,
+        phase: 'REVEAL',
+        playerHand: prev.playerHand.filter((c) => !deployedIds.has(c.id)),
+        partnerHand: prev.partnerHand.filter((c) => !deployedIds.has(c.id)),
+        pendingPlayerFormation: revealedPlayerForm,
+        pendingOpponentFormation: revealedOppForm,
+        combatLog: [
+          'Both commanders lock formations — REVEALING...',
+          'WARRIOR · SENTINEL · MAGE prepare simultaneous clash!',
+        ],
+      }));
+    } catch (err) {
+      onNotice(err instanceof Error ? err.message : 'Unable to lock clash phase.');
+    } finally {
+      submittingPhaseRef.current = false;
+    }
+  };
+
   // 15s Pre-Match Countdown (2v2) & 40s Planning Countdown (1v1 & 2v2)
   useEffect(() => {
-    if (duel.phase !== 'PRE_MATCH' && duel.phase !== 'PLANNING') return;
+    if ((duel.phase !== 'PRE_MATCH' && duel.phase !== 'PLANNING') || initializingBattle) return;
     const limit = duel.phase === 'PRE_MATCH' ? PRE_MATCH_SECONDS : TURN_TIMER_SECONDS;
     setSecondsLeft(limit);
 
@@ -704,15 +863,14 @@ export const ArenaColiseum: React.FC<ArenaColiseumProps> = ({
       setSecondsLeft((prev) => {
         if (prev <= 1) {
           window.clearInterval(interval);
-          setDuel((cur) => {
-            if (cur.phase === 'PRE_MATCH') {
-              return resolvePreMatchCoinFlip(cur, { autoChoose: true });
-            }
-            if (cur.phase === 'PLANNING') {
-              return endPlanningPhase(cur, { allowAutoFill: true });
-            }
-            return cur;
-          });
+          const curPhase = duelRef.current.phase;
+          if (curPhase === 'PRE_MATCH') {
+            void resolvePreMatchWithServer('AUTO_CHOOSE')
+              .then((res) => setDuel(res.duel))
+              .catch(() => {});
+          } else if (curPhase === 'PLANNING') {
+            void submitEndPhaseToServer(true);
+          }
           return 0;
         }
         return prev - 1;
@@ -720,7 +878,7 @@ export const ArenaColiseum: React.FC<ArenaColiseumProps> = ({
     }, 1000);
 
     return () => window.clearInterval(interval);
-  }, [duel.phase, duel.turn]);
+  }, [duel.phase, duel.turn, initializingBattle]);
 
   // Stage A: Simultaneous 3D flip upon entering REVEAL
   useEffect(() => {
@@ -731,7 +889,10 @@ export const ArenaColiseum: React.FC<ArenaColiseumProps> = ({
     setFlipReady(false);
     const raf = window.setTimeout(() => setFlipReady(true), 24);
     const resolveTimer = window.setTimeout(() => {
-      setDuel((cur) => resolveFormationClash(cur));
+      const pending = pendingTurnRef.current;
+      if (pending) {
+        setDuel(pending.clashedDuel);
+      }
     }, REVEAL_DURATION_MS);
     return () => {
       window.clearTimeout(raf);
@@ -743,48 +904,25 @@ export const ArenaColiseum: React.FC<ArenaColiseumProps> = ({
   useEffect(() => {
     if (duel.phase !== 'CLASH_RESOLVE') return;
     const t = window.setTimeout(() => {
-      setDuel((cur) =>
-        advanceAfterClash(cur, {
-          shadowMonarchLevel,
-          sovereignsEchoEquipped,
-          existingShadowSourceIds,
-        }),
-      );
+      const pending = pendingTurnRef.current;
+      if (pending) {
+        setDuel(pending.nextDuel);
+      }
     }, CLASH_DURATION_MS);
     return () => window.clearTimeout(t);
-  }, [duel.phase, shadowMonarchLevel, sovereignsEchoEquipped]);
+  }, [duel.phase]);
 
+  // Authoritative server progression hydration on DUEL_END
   useEffect(() => {
     if (duel.phase !== 'DUEL_END' || outcomeAppliedRef.current) return;
+    const pending = pendingTurnRef.current;
+    if (!pending) return;
     outcomeAppliedRef.current = true;
-    const won = duel.winner === 'PLAYER';
-    const isDraw = duel.winner === 'DRAW';
-    setPlayer((prev) => {
-      if (duel.isFinalTrial) {
-        return completeFinalTrial(prev, won);
-      }
-      return applyColiseumOutcome(prev, {
-        won,
-        isDraw,
-        coresDelta: duel.coresReward + duel.mvpBonusCores,
-        rpDelta: duel.rpReward,
-        opponentRank: duel.opponentRank,
-        mode: duel.mode,
-        fromScenario,
-      });
-    });
-  }, [
-    duel.phase,
-    duel.winner,
-    duel.coresReward,
-    duel.mvpBonusCores,
-    duel.rpReward,
-    duel.opponentRank,
-    duel.mode,
-    duel.isFinalTrial,
-    fromScenario,
-    setPlayer,
-  ]);
+    setPlayer(pending.serverPlayer);
+    if (pending.rewardsBlocked) {
+      onNotice('Account flagged for review: positive rewards restricted.');
+    }
+  }, [duel.phase, setPlayer, onNotice]);
 
   useEffect(() => {
     if (duel.phase !== 'ARISE_SHATTER') return;
@@ -799,58 +937,76 @@ export const ArenaColiseum: React.FC<ArenaColiseumProps> = ({
     setActiveHandTab('PLAYER');
   }, [duel.turn, duel.leaderSide]);
 
-  const handleCoinFlipChoice = (call: CoinFace) => {
-    if (duel.phase !== 'PRE_MATCH' || coinPhase !== 'IDLE') return;
+  const handleCoinFlipChoice = async (call: CoinFace) => {
+    if (duel.phase !== 'PRE_MATCH' || coinPhase !== 'IDLE' || initializingBattle) return;
     clearCoinTimers();
-    const resultFace: CoinFace = Math.random() < 0.5 ? 'HEADS' : 'TAILS';
-    const playerLeads = call === resultFace;
-    setCoinCall(call);
-    setCoinTargetFace(resultFace);
-    setCoinPhase('FLIPPING');
-    setCoinLandedText(null);
-
-    const landId = window.setTimeout(() => {
-      setCoinPhase('LANDED');
-      setCoinLandedText(
-        `${resultFace}! ${
-          playerLeads
-            ? `LEADER: ${duel.playerName} — COMMANDER`
-            : `LEADER: ${duel.partnerName} — COMMANDER`
-        }`,
-      );
-    }, 2200);
-
-    const doneId = window.setTimeout(() => {
-      setCoinPhase('IDLE');
+    try {
+      const res = await resolvePreMatchWithServer('COIN_FLIP', call);
+      const resultFace: CoinFace = res.leaderDecision?.coinResult ?? call;
+      const playerLeads = res.duel.leaderSide === 'PLAYER';
+      setCoinCall(call);
+      setCoinTargetFace(resultFace);
+      setCoinPhase('FLIPPING');
       setCoinLandedText(null);
-      setDuel((cur) =>
-        resolvePreMatchCoinFlip(cur, {
-          call,
-          coinResult: resultFace,
-        }),
-      );
-    }, 3050);
 
-    coinTimersRef.current = [landId, doneId];
+      const landId = window.setTimeout(() => {
+        setCoinPhase('LANDED');
+        setCoinLandedText(
+          `${resultFace}! ${
+            playerLeads
+              ? `LEADER: ${res.duel.playerName} — COMMANDER`
+              : `LEADER: ${res.duel.partnerName} — COMMANDER`
+          }`,
+        );
+      }, 2200);
+
+      const doneId = window.setTimeout(() => {
+        setCoinPhase('IDLE');
+        setCoinLandedText(null);
+        setDuel(res.duel);
+      }, 3050);
+
+      coinTimersRef.current = [landId, doneId];
+    } catch (err) {
+      onNotice(err instanceof Error ? err.message : 'Coin flip failed.');
+    }
   };
 
-  const handleAutoChooseLeader = () => {
-    if (duel.phase !== 'PRE_MATCH' || coinPhase !== 'IDLE') return;
+  const handleAutoChooseLeader = async () => {
+    if (duel.phase !== 'PRE_MATCH' || coinPhase !== 'IDLE' || initializingBattle) return;
     clearCoinTimers();
-    setDuel((cur) => resolvePreMatchCoinFlip(cur, { autoChoose: true }));
+    try {
+      const res = await resolvePreMatchWithServer('AUTO_CHOOSE');
+      setDuel(res.duel);
+    } catch (err) {
+      onNotice(err instanceof Error ? err.message : 'Leader selection failed.');
+    }
   };
 
-  const handleClaimLeadershipClash = () => {
-    if (duel.phase !== 'PRE_MATCH' || coinPhase !== 'IDLE') return;
+  const handleClaimLeadershipClash = async () => {
+    if (duel.phase !== 'PRE_MATCH' || coinPhase !== 'IDLE' || initializingBattle) return;
     clearCoinTimers();
-    setDuel((cur) => resolveClaimLeadershipClash(cur, { bothClaim: true }));
+    try {
+      const res = await resolvePreMatchWithServer('CLAIM_CLASH');
+      setDuel(res.duel);
+    } catch (err) {
+      onNotice(err instanceof Error ? err.message : 'Leadership claim failed.');
+    }
   };
 
   const handleCardTap = (cardId: string) => {
-    if (duel.phase !== 'PLANNING') return;
+    if (duel.phase !== 'PLANNING' || initializingBattle) return;
     const assignedSlot = isCardAssignedToSlot(duel.playerSlots, cardId);
     if (assignedSlot && activeHandTab === 'PLAYER' && duel.leaderSide === 'PLAYER') {
-      setDuel((cur) => unassignRoleSlot(cur, assignedSlot));
+      setDuel((cur) => {
+        const next = unassignRoleSlot(cur, assignedSlot);
+        enqueueSlotsSync({
+          WARRIOR: next.playerSlots.WARRIOR?.id ?? null,
+          SENTINEL: next.playerSlots.SENTINEL?.id ?? null,
+          MAGE: next.playerSlots.MAGE?.id ?? null,
+        });
+        return next;
+      });
       return;
     }
     setDuel((cur) => ({
@@ -860,10 +1016,22 @@ export const ArenaColiseum: React.FC<ArenaColiseumProps> = ({
   };
 
   const handleSocketTap = (role: RoleSlot) => {
-    if (duel.phase !== 'PLANNING') return;
+    if (duel.phase !== 'PLANNING' || initializingBattle) return;
     if (is2v2 && duel.leaderSide === 'PARTNER') {
       if (duel.selectedHandCardId) {
-        setDuel((cur) => offerPartnerCard(cur, duel.selectedHandCardId!, role));
+        const offerCardId = duel.selectedHandCardId;
+        setDuel((cur) => offerPartnerCard(cur, offerCardId, role));
+        const session = serverSessionRef.current;
+        if (session) {
+          void sendServer2v2Action({
+            battleId: session.battleId,
+            action: 'OFFER',
+            cardId: offerCardId,
+            targetRole: role,
+          })
+            .then((res) => setDuel(res.duel))
+            .catch(() => {});
+        }
         onNotice(`Offered card to @Kael for ${role}!`);
       } else {
         onNotice('@Kael commands this turn — tap a card in your hand to OFFER TO LEADER.');
@@ -881,7 +1049,15 @@ export const ArenaColiseum: React.FC<ArenaColiseumProps> = ({
 
     if (duel.playerSlotsLocked[role] && is2v2) {
       if (selectedId) {
-        setDuel((cur) => assignCardToRole(cur, selectedId, role));
+        setDuel((cur) => {
+          const next = assignCardToRole(cur, selectedId, role);
+          enqueueSlotsSync({
+            WARRIOR: next.playerSlots.WARRIOR?.id ?? null,
+            SENTINEL: next.playerSlots.SENTINEL?.id ?? null,
+            MAGE: next.playerSlots.MAGE?.id ?? null,
+          });
+          return next;
+        });
       } else {
         onNotice(`Keeping ${existing?.name ?? role} (${existing?.currentHp ?? 0} HP). Select a fresh card to replace.`);
       }
@@ -889,7 +1065,15 @@ export const ArenaColiseum: React.FC<ArenaColiseumProps> = ({
     }
 
     if (existing && (!selectedId || existing.id === selectedId)) {
-      setDuel((cur) => unassignRoleSlot(cur, role));
+      setDuel((cur) => {
+        const next = unassignRoleSlot(cur, role);
+        enqueueSlotsSync({
+          WARRIOR: next.playerSlots.WARRIOR?.id ?? null,
+          SENTINEL: next.playerSlots.SENTINEL?.id ?? null,
+          MAGE: next.playerSlots.MAGE?.id ?? null,
+        });
+        return next;
+      });
       return;
     }
 
@@ -898,7 +1082,15 @@ export const ArenaColiseum: React.FC<ArenaColiseumProps> = ({
         duel.playerHand.find((c) => c.id === selectedId) ??
         duel.partnerHand.find((c) => c.id === selectedId);
       if (selectedCard && doesCardMatchRole(selectedCard, role)) {
-        setDuel((cur) => assignCardToRole(cur, selectedId, role));
+        setDuel((cur) => {
+          const next = assignCardToRole(cur, selectedId, role);
+          enqueueSlotsSync({
+            WARRIOR: next.playerSlots.WARRIOR?.id ?? null,
+            SENTINEL: next.playerSlots.SENTINEL?.id ?? null,
+            MAGE: next.playerSlots.MAGE?.id ?? null,
+          });
+          return next;
+        });
         return;
       }
     }
@@ -911,51 +1103,95 @@ export const ArenaColiseum: React.FC<ArenaColiseumProps> = ({
       (selectedId ? duel.playerHand.find((c) => c.id === selectedId) : undefined) ??
       unassigned[0];
     if (matching) {
-      setDuel((cur) => assignCardToRole(cur, matching.id, role));
+      setDuel((cur) => {
+        const next = assignCardToRole(cur, matching.id, role);
+        enqueueSlotsSync({
+          WARRIOR: next.playerSlots.WARRIOR?.id ?? null,
+          SENTINEL: next.playerSlots.SENTINEL?.id ?? null,
+          MAGE: next.playerSlots.MAGE?.id ?? null,
+        });
+        return next;
+      });
     }
   };
 
   const handleOfferSelectedCard = () => {
-    if (!is2v2 || duel.phase !== 'PLANNING' || !duel.selectedHandCardId) return;
+    if (!is2v2 || duel.phase !== 'PLANNING' || !duel.selectedHandCardId || initializingBattle) return;
     const card =
       duel.playerHand.find((c) => c.id === duel.selectedHandCardId) ??
       duel.partnerHand.find((c) => c.id === duel.selectedHandCardId);
     if (!card) return;
     const targetRole = getNativeRoleSlot(card);
     setDuel((cur) => offerPartnerCard(cur, card.id, targetRole));
+    const session = serverSessionRef.current;
+    if (session) {
+      void sendServer2v2Action({
+        battleId: session.battleId,
+        action: 'OFFER',
+        cardId: card.id,
+        targetRole,
+      })
+        .then((res) => setDuel(res.duel))
+        .catch(() => {});
+    }
     onNotice(`Transfer Ribbon linked ${card.name} → ${targetRole} (+1 Special)!`);
   };
 
   const handleAcceptPartnerOffer = () => {
-    if (!is2v2 || duel.phase !== 'PLANNING' || !duel.partnerOffer) return;
+    if (!is2v2 || duel.phase !== 'PLANNING' || !duel.partnerOffer || initializingBattle) return;
     setDuel((cur) => acceptPartnerOffer(cur));
+    const session = serverSessionRef.current;
+    if (session) {
+      void sendServer2v2Action({
+        battleId: session.battleId,
+        action: 'ACCEPT_OFFER',
+      })
+        .then((res) => setDuel(res.duel))
+        .catch(() => {});
+    }
   };
 
   const handleSendPing = (pingId: (typeof STRATEGY_PINGS)[number]['id']) => {
-    if (!is2v2 || duel.phase !== 'PLANNING') return;
+    if (!is2v2 || duel.phase !== 'PLANNING' || initializingBattle) return;
     setDuel((cur) => sendStrategyPing(cur, pingId));
+    const session = serverSessionRef.current;
+    if (session) {
+      void sendServer2v2Action({
+        battleId: session.battleId,
+        action: 'PING',
+        pingId,
+      })
+        .then((res) => setDuel(res.duel))
+        .catch(() => {});
+    }
   };
 
   const handleSwapLeader = () => {
-    if (!duel.canSwapLeader) return;
+    if (!duel.canSwapLeader || initializingBattle) return;
     setDuel((cur) => swapLeaderAfterTurn2(cur));
+    const session = serverSessionRef.current;
+    if (session) {
+      void sendServer2v2Action({
+        battleId: session.battleId,
+        action: 'SWAP_LEADER',
+      })
+        .then((res) => setDuel(res.duel))
+        .catch(() => {});
+    }
     onNotice('Leader role swapped for Turns 3–4!');
   };
 
   const handleEndPhase = () => {
-    if (!canEndPhase(duel)) return;
-    setDuel((cur) => endPlanningPhase(cur));
+    if (!canEndPhase(duel) || initializingBattle) return;
+    void submitEndPhaseToServer(false);
   };
 
   const handleContinueAfterClash = () => {
     if (duel.phase !== 'CLASH_RESOLVE') return;
-    setDuel((cur) =>
-      advanceAfterClash(cur, {
-        shadowMonarchLevel,
-        sovereignsEchoEquipped,
-        existingShadowSourceIds,
-      }),
-    );
+    const pending = pendingTurnRef.current;
+    if (pending) {
+      setDuel(pending.nextDuel);
+    }
   };
 
   const handleRestart = () => {
@@ -973,6 +1209,9 @@ export const ArenaColiseum: React.FC<ArenaColiseumProps> = ({
         isFinalTrial,
       }),
     );
+    const epoch = battleEpochRef.current + 1;
+    battleEpochRef.current = epoch;
+    startServerSession(epoch);
   };
 
   const escalationActive = duel.turn >= 3;
@@ -2004,9 +2243,20 @@ export const ArenaColiseum: React.FC<ArenaColiseumProps> = ({
             <button
               type="button"
               data-testid="equip-extracted-shadow-btn"
-              onClick={() => {
+              onClick={async () => {
                 const extracted = duel.extractedShadow!;
-                setPlayer((prev) => extractAndEquipShadow(prev, extracted));
+                if (!player.deckSlots.includes(extracted.id)) {
+                  try {
+                    const res = await updateServerDeckSlot({
+                      action: 'toggle',
+                      cardId: extracted.id,
+                      preferredSlotIdx: 0,
+                    });
+                    setPlayer(res.player);
+                  } catch {
+                    // Server already persists extracted shadow in arsenal
+                  }
+                }
                 onNotice(`Shadow Extracted & Equipped: ${extracted.name}`);
                 onClose();
               }}
@@ -2018,12 +2268,6 @@ export const ArenaColiseum: React.FC<ArenaColiseumProps> = ({
               type="button"
               onClick={() => {
                 const extracted = duel.extractedShadow!;
-                setPlayer((prev) => ({
-                  ...prev,
-                  deck: prev.deck.some((c) => c.id === extracted.id)
-                    ? prev.deck
-                    : [extracted, ...prev.deck],
-                }));
                 onNotice(`Stored Shadow: ${extracted.name} in Arsenal`);
                 onClose();
               }}

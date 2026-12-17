@@ -7,11 +7,8 @@ import {
   MAX_DECK_SLOTS,
   PANTHEON_DIVINE_RANKS,
   SEASON_NEW_GODS_CAP,
-  acceptAscension,
-  burnCardToUpgrade,
   calculateRpChange,
   canBurnCardToUpgrade,
-  declineAscension,
   getCardDisplayHp,
   getCardEffectText,
   getCardRole,
@@ -22,20 +19,25 @@ import {
   getS_RankLeaderboard,
   getShadowSlotOccupied,
   isPlayerAscensionEligible,
-  lockArenaStance,
   previewCardBurnUpgrade,
-  revealHiddenRule,
-  sacrificeDeckCard,
-  startNewSeason,
-  toggleDeckCardSlot,
-  unlockOrEquipFoil,
   type ActiveWindow,
   type ArenaMode,
   type ArenaStance,
   type CardFoilId,
+  type LeaderboardEntry,
   type PlayerState,
   type RankTransitionNotice,
 } from '../gameState';
+import {
+  burnServerCard,
+  fetchServerSRankLeaderboard,
+  lockServerStance,
+  runServerAscensionAction,
+  runServerScenarioAction,
+  unlockOrEquipServerFoil,
+  updateServerDeckSlot,
+  updateServerSettings,
+} from '../apiClient';
 import {
   BurnAshShatterSvg,
   CardRarityGem,
@@ -198,7 +200,7 @@ const DeckScreenView: React.FC<{
     });
   };
 
-  const handleEquipForCard = (cardId: string, explicitSlotIdx?: number) => {
+  const handleEquipForCard = async (cardId: string, explicitSlotIdx?: number) => {
     const slotChoice = typeof explicitSlotIdx === 'number' ? explicitSlotIdx : preferredSlot;
     const isAlreadyInDeck = slots.includes(cardId);
     const allSlotsFull = slots.every((id) => id !== null);
@@ -216,18 +218,22 @@ const DeckScreenView: React.FC<{
       return;
     }
 
-    const res = toggleDeckCardSlot(player, cardId, slotChoice);
-    if (res.action === 'blocked') {
-      onNotice(res.message);
-      return;
+    try {
+      const res = await updateServerDeckSlot({
+        action: 'toggle',
+        cardId,
+        preferredSlotIdx: slotChoice,
+      });
+      setPlayer(res.player);
+      if ((res.action === 'equipped' || res.action === 'replaced') && typeof res.slotIndex === 'number') {
+        setPulsedSlot({ idx: res.slotIndex, tick: Date.now() });
+      }
+      setSwapSlotCardId(null);
+      setPreferredSlot(undefined);
+      if (res.message) onNotice(res.message);
+    } catch (err) {
+      onNotice(err instanceof Error ? err.message : 'Unable to update deck slot.');
     }
-    setPlayer((prev) => toggleDeckCardSlot(prev, cardId, slotChoice).nextState);
-    if (res.action === 'equipped' || res.action === 'replaced') {
-      setPulsedSlot({ idx: res.slotIndex, tick: Date.now() });
-    }
-    setSwapSlotCardId(null);
-    setPreferredSlot(undefined);
-    onNotice(res.message);
   };
 
   const handleCardTapInteraction = (cardId: string, idx: number, source: 'carousel' | 'list') => {
@@ -290,28 +296,28 @@ const DeckScreenView: React.FC<{
     }
 
     setBurningFodderId(fodderCard.id);
-    const execTimer = window.setTimeout(() => {
-      const outcome = burnCardToUpgrade(player, targetCard.id, fodderCard.id);
-      if (outcome.error || !outcome.burnedCard || !outcome.updatedCard) {
+    const execTimer = window.setTimeout(async () => {
+      try {
+        const outcome = await burnServerCard(targetCard.id, fodderCard.id);
+        setPlayer(outcome.player);
         setBurningFodderId(null);
-        onNotice(outcome.error ?? 'Burn failed.');
-        return;
-      }
-      setPlayer((prev) => burnCardToUpgrade(prev, targetCard.id, fodderCard.id).nextState);
-      setBurningFodderId(null);
-      setBurnerFodderId(null);
-      setPulsedUpgradeCardId(targetCard.id);
-      const parts = [
-        outcome.gainAtk > 0 ? `+${outcome.gainAtk} ATK` : null,
-        outcome.gainDef > 0 ? `+${outcome.gainDef} DEF` : null,
-        outcome.gainHp > 0 ? `+${outcome.gainHp} HP` : null,
-      ].filter(Boolean);
-      onNotice(`Burned ${fodderCard.name} -> ${targetCard.name} (${parts.join(' ')})`);
+        setBurnerFodderId(null);
+        setPulsedUpgradeCardId(targetCard.id);
+        const parts = [
+          outcome.gainAtk > 0 ? `+${outcome.gainAtk} ATK` : null,
+          outcome.gainDef > 0 ? `+${outcome.gainDef} DEF` : null,
+          outcome.gainHp > 0 ? `+${outcome.gainHp} HP` : null,
+        ].filter(Boolean);
+        onNotice(`Burned ${fodderCard.name} -> ${targetCard.name} (${parts.join(' ')})`);
 
-      const clearPulseTimer = window.setTimeout(() => {
-        setPulsedUpgradeCardId((cur) => (cur === targetCard.id ? null : cur));
-      }, 540);
-      burnTimersRef.current.push(clearPulseTimer);
+        const clearPulseTimer = window.setTimeout(() => {
+          setPulsedUpgradeCardId((cur) => (cur === targetCard.id ? null : cur));
+        }, 540);
+        burnTimersRef.current.push(clearPulseTimer);
+      } catch (err) {
+        setBurningFodderId(null);
+        onNotice(err instanceof Error ? err.message : 'Burn failed.');
+      }
     }, 460);
     burnTimersRef.current.push(execTimer);
   };
@@ -539,12 +545,20 @@ const DeckScreenView: React.FC<{
                       tone="cream"
                       roughness={72}
                       durationMs={820}
-                      onComplete={() => {
-                        const res = sacrificeDeckCard(player, card.id);
-                        setTearingCardId(null);
-                        if (res.sacrificed) {
-                          setPlayer((prev) => sacrificeDeckCard(prev, card.id).nextState);
-                          onNotice(`Sacrificed ${res.sacrificed.name} · +${res.coresGained} Cores`);
+                      onComplete={async () => {
+                        try {
+                          const res = await updateServerDeckSlot({
+                            action: 'sacrifice',
+                            cardId: card.id,
+                          });
+                          setTearingCardId(null);
+                          setPlayer(res.player);
+                          onNotice(
+                            `Sacrificed ${res.sacrificedName ?? card.name} · +${res.coresGained ?? 25} Cores`,
+                          );
+                        } catch (err) {
+                          setTearingCardId(null);
+                          onNotice(err instanceof Error ? err.message : 'Cannot sacrifice card.');
                         }
                       }}
                       fromSlot={
@@ -901,18 +915,18 @@ const DeckScreenView: React.FC<{
                   key={foilOpt.id}
                   type="button"
                   aria-pressed={isFoilEquipped}
-                  onClick={() => {
-                    const outcome = unlockOrEquipFoil(player, foilOpt.id as CardFoilId);
-                    if (outcome.error) {
-                      onNotice(outcome.error);
-                      return;
+                  onClick={async () => {
+                    try {
+                      const outcome = await unlockOrEquipServerFoil(foilOpt.id as CardFoilId);
+                      setPlayer(outcome.player);
+                      onNotice(
+                        outcome.unlockedNow
+                          ? `Unlocked & Equipped ${foilOpt.label}! (-${foilOpt.cost} Cores)`
+                          : `Equipped ${foilOpt.label}`,
+                      );
+                    } catch (err) {
+                      onNotice(err instanceof Error ? err.message : 'Unable to equip foil.');
                     }
-                    setPlayer((prev) => unlockOrEquipFoil(prev, foilOpt.id as CardFoilId).nextState);
-                    onNotice(
-                      outcome.unlockedNow
-                        ? `Unlocked & Equipped ${foilOpt.label}! (-${foilOpt.cost} Cores)`
-                        : `Equipped ${foilOpt.label}`,
-                    );
                   }}
                   className="rpg-liquid-glass rounded-xl px-3.5 py-2.5 flex items-center justify-between cursor-pointer active:scale-[0.99]"
                   style={
@@ -1160,6 +1174,50 @@ export const ActiveSystemWindowHost: React.FC<{
     activeWindow.type === 'arena' && activeWindow.mode ? activeWindow.mode : '1v1',
   );
   const [ladderTab, setLadderTab] = useState<'LADDER' | 'PANTHEON'>('LADDER');
+  const [serverBoard, setServerBoard] = useState<{
+    entries: LeaderboardEntry[];
+    seasonNewGodsAscended: number;
+  } | null>(null);
+
+  useEffect(() => {
+    if (activeWindow.type !== 'ladder') return;
+    let cancelled = false;
+    void fetchServerSRankLeaderboard()
+      .then((res) => {
+        if (!cancelled) {
+          setServerBoard({
+            entries: res.entries,
+            seasonNewGodsAscended: res.seasonNewGodsAscended,
+          });
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeWindow.type, player.rp, player.wins, player.losses, player.rank]);
+  const [serverBoard, setServerBoard] = useState<{
+    entries: LeaderboardEntry[];
+    seasonNewGodsAscended: number;
+  } | null>(null);
+
+  useEffect(() => {
+    if (activeWindow.type !== 'ladder') return;
+    let cancelled = false;
+    void fetchServerSRankLeaderboard()
+      .then((res) => {
+        if (!cancelled) {
+          setServerBoard({
+            entries: res.entries,
+            seasonNewGodsAscended: res.seasonNewGodsAscended,
+          });
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeWindow.type, player.rp, player.wins, player.losses, player.rank]);
 
   if (activeWindow.type === 'coliseum') {
     return (
@@ -1245,9 +1303,14 @@ export const ActiveSystemWindowHost: React.FC<{
           <button
             type="button"
             disabled={player.hiddenRuleRevealed || player.insight <= 0}
-            onClick={() => {
-              setPlayer((prev) => revealHiddenRule(prev));
-              onNotice('Hidden Rule deciphered (-1 Insight)');
+            onClick={async () => {
+              try {
+                const res = await runServerScenarioAction('reveal');
+                setPlayer(res.player);
+                onNotice('Hidden Rule deciphered (-1 Insight)');
+              } catch (err) {
+                onNotice(err instanceof Error ? err.message : 'Unable to reveal rule.');
+              }
             }}
             className="rounded-xl rpg-reliquary-tablet h-11 px-3 flex items-center justify-center gap-2 text-xs font-black text-[#67E8F9] disabled:opacity-40 cursor-pointer"
           >
@@ -1386,8 +1449,13 @@ export const ActiveSystemWindowHost: React.FC<{
         <button
           type="button"
           data-testid="lock-stance-btn"
-          onClick={() => {
-            setPlayer((prev) => lockArenaStance(prev, draftStance));
+          onClick={async () => {
+            try {
+              const res = await lockServerStance(draftStance);
+              setPlayer(res.player);
+            } catch {
+              // Proceed cleanly if transient error
+            }
             onOpenWindow({
               type: 'coliseum',
               mode: draftMode,
@@ -1606,7 +1674,7 @@ export const ActiveSystemWindowHost: React.FC<{
 
   if (activeWindow.type === 'ladder') {
     const rankInfo = getRankTierInfo(player.rank);
-    const sRankBoard = getS_RankLeaderboard(player);
+    const sRankBoard = serverBoard?.entries ?? getS_RankLeaderboard(player);
     const eligible = isPlayerAscensionEligible(player);
     const pantheonList =
       player.rank === 'ASCENDED'
@@ -1699,9 +1767,14 @@ export const ActiveSystemWindowHost: React.FC<{
               <button
                 type="button"
                 data-testid="accept-ascension-btn"
-                onClick={() => {
-                  setPlayer((prev) => acceptAscension(prev));
-                  onOpenWindow({ type: 'trial' });
+                onClick={async () => {
+                  try {
+                    const res = await runServerAscensionAction('accept');
+                    setPlayer(res.player);
+                    onOpenWindow({ type: 'trial' });
+                  } catch (err) {
+                    onNotice(err instanceof Error ? err.message : 'Unable to begin trial.');
+                  }
                 }}
                 className="h-9 rounded-xl bg-gradient-to-r from-[#F59E0B] to-[#FEF3C7] text-[#1A0D02] text-[10px] font-black uppercase tracking-wider cursor-pointer active:scale-95"
               >
@@ -1710,9 +1783,14 @@ export const ActiveSystemWindowHost: React.FC<{
               <button
                 type="button"
                 data-testid="decline-ascension-btn"
-                onClick={() => {
-                  setPlayer((prev) => declineAscension(prev));
-                  onNotice('Remained S-Rank Monarch.');
+                onClick={async () => {
+                  try {
+                    const res = await runServerAscensionAction('decline');
+                    setPlayer(res.player);
+                    onNotice('Remained S-Rank Monarch.');
+                  } catch (err) {
+                    onNotice(err instanceof Error ? err.message : 'Unable to update status.');
+                  }
                 }}
                 className="h-9 rounded-xl bg-[#160B2E] border border-white/25 text-[#CBD5E1] text-[10px] font-black uppercase tracking-wider cursor-pointer active:scale-95"
               >
@@ -1773,9 +1851,14 @@ export const ActiveSystemWindowHost: React.FC<{
                 <button
                   type="button"
                   data-testid="new-season-btn"
-                  onClick={() => {
-                    setPlayer((prev) => startNewSeason(prev));
-                    onNotice('New Season initiated!');
+                  onClick={async () => {
+                    try {
+                      const res = await runServerAscensionAction('new-season');
+                      setPlayer(res.player);
+                      onNotice('New Season initiated!');
+                    } catch (err) {
+                      onNotice(err instanceof Error ? err.message : 'Unable to start season.');
+                    }
                   }}
                   className="mt-1 h-10 rounded-xl bg-gradient-to-r from-[#5B21B6] to-[#0891B2] border border-[#67E8F9]/60 text-[11px] font-black tracking-wider text-white uppercase cursor-pointer"
                 >
@@ -1901,9 +1984,16 @@ export const ActiveSystemWindowHost: React.FC<{
         <span className="text-sm font-semibold text-[#F8FAFC]">CRT Scanline Overlay</span>
         <button
           type="button"
-          onClick={() =>
-            setPlayer((prev) => ({ ...prev, scanlinesEnabled: !prev.scanlinesEnabled }))
-          }
+          onClick={async () => {
+            const nextVal = !player.scanlinesEnabled;
+            setPlayer((prev) => ({ ...prev, scanlinesEnabled: nextVal }));
+            try {
+              const res = await updateServerSettings({ scanlinesEnabled: nextVal });
+              setPlayer(res.player);
+            } catch {
+              // Ignore transient network failure
+            }
+          }}
           className="rounded-xl rpg-reliquary-tablet px-3 py-1.5 text-xs font-black text-[#67E8F9] cursor-pointer"
         >
           {player.scanlinesEnabled ? 'ON' : 'OFF'}
@@ -1913,9 +2003,16 @@ export const ActiveSystemWindowHost: React.FC<{
         <span className="text-sm font-semibold text-[#F8FAFC]">Ambient Ember Sparks</span>
         <button
           type="button"
-          onClick={() =>
-            setPlayer((prev) => ({ ...prev, particlesEnabled: !prev.particlesEnabled }))
-          }
+          onClick={async () => {
+            const nextVal = !player.particlesEnabled;
+            setPlayer((prev) => ({ ...prev, particlesEnabled: nextVal }));
+            try {
+              const res = await updateServerSettings({ particlesEnabled: nextVal });
+              setPlayer(res.player);
+            } catch {
+              // Ignore transient network failure
+            }
+          }}
           className="rounded-xl rpg-reliquary-tablet px-3 py-1.5 text-xs font-black text-[#67E8F9] cursor-pointer"
         >
           {player.particlesEnabled ? 'ON' : 'OFF'}

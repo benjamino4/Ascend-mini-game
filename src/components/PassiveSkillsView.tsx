@@ -2,14 +2,12 @@ import React, { useEffect, useState } from 'react';
 import {
   MAX_MAIN_SKILL_SLOTS,
   PASSIVE_SKILLS_CATALOG,
-  equipPassiveSkill,
   getSkillUpgradeCost,
-  unequipPassiveSkill,
-  upgradePassiveSkill,
   type PassiveSkillDef,
   type PlayerState,
   type SkillCategory,
 } from '../gameState';
+import { equipOrUpgradeServerSkill } from '../apiClient';
 import {
   CheckRuneIcon,
   CloseRuneIcon,
@@ -66,6 +64,7 @@ export const PassiveSkillsView: React.FC<{
   const [selectedSkillId, setSelectedSkillId] = useState<string | null>(null);
   const [swapPickerForId, setSwapPickerForId] = useState<string | null>(null);
   const [pulsedSlot, setPulsedSlot] = useState<{ idx: number; tick: number } | null>(null);
+  const [pendingAction, setPendingAction] = useState(false);
 
   useEffect(() => {
     const handleKey = (e: KeyboardEvent) => {
@@ -96,45 +95,72 @@ export const PassiveSkillsView: React.FC<{
   const selectedUpgradeCost = selectedDef ? getSkillUpgradeCost(selectedDef.id, selectedLevel) : 30;
   const selectedIsMax = selectedDef ? selectedLevel >= selectedDef.maxLevel : false;
 
-  const handleEquipOrSwap = (skillId: string, replaceSlotIdx?: number) => {
-    const res = equipPassiveSkill(player, skillId, replaceSlotIdx);
-    if (res.action === 'slots_full') {
-      setSelectedSkillId(skillId);
-      setSwapPickerForId(skillId);
+  const handleEquipOrSwap = async (skillId: string, replaceSlotIdx?: number) => {
+    if (pendingAction) return;
+    setPendingAction(true);
+    try {
+      const res = await equipOrUpgradeServerSkill({
+        action: 'equip',
+        skillId,
+        replaceSlotIdx,
+      });
+      if (res.action === 'slots_full') {
+        setSelectedSkillId(skillId);
+        setSwapPickerForId(skillId);
+        onNotice(res.message);
+        return;
+      }
+      setPlayer(res.player);
+      if ((res.action === 'equipped' || res.action === 'swapped') && typeof res.slotIndex === 'number') {
+        setPulsedSlot({ idx: res.slotIndex, tick: Date.now() });
+        setSwapPickerForId(null);
+      }
       onNotice(res.message);
-      return;
+    } catch (err) {
+      onNotice(err instanceof Error ? err.message : 'Unable to equip skill.');
+    } finally {
+      setPendingAction(false);
     }
-    if (res.action === 'equipped' || res.action === 'swapped') {
-      setPlayer((prev) => equipPassiveSkill(prev, skillId, replaceSlotIdx).nextState);
-      setPulsedSlot({ idx: res.slotIndex, tick: Date.now() });
+  };
+
+  const handleUnequip = async (skillId: string) => {
+    if (pendingAction) return;
+    setPendingAction(true);
+    try {
+      const res = await equipOrUpgradeServerSkill({
+        action: 'unequip',
+        skillId,
+      });
+      setPlayer(res.player);
       setSwapPickerForId(null);
       onNotice(res.message);
-      return;
+    } catch (err) {
+      onNotice(err instanceof Error ? err.message : 'Unable to unequip skill.');
+    } finally {
+      setPendingAction(false);
     }
-    onNotice(res.message);
   };
 
-  const handleUnequip = (skillId: string) => {
-    const res = unequipPassiveSkill(player, skillId);
-    if (!res.removed) return;
-    setPlayer((prev) => unequipPassiveSkill(prev, skillId).nextState);
-    setSwapPickerForId(null);
-    onNotice(res.message);
-  };
-
-  const handleUpgrade = (skillId: string) => {
-    const res = upgradePassiveSkill(player, skillId);
-    if (!res.upgraded) {
-      onNotice(res.error ?? 'Cannot upgrade.');
-      return;
+  const handleUpgrade = async (skillId: string) => {
+    if (pendingAction) return;
+    setPendingAction(true);
+    try {
+      const res = await equipOrUpgradeServerSkill({
+        action: 'upgrade',
+        skillId,
+      });
+      setPlayer(res.player);
+      const slotIdx = equippedIds.indexOf(skillId);
+      if (slotIdx >= 0) {
+        setPulsedSlot({ idx: slotIdx, tick: Date.now() });
+      }
+      const def = getSkillDef(skillId);
+      onNotice(`${def?.name ?? 'Skill'} upgraded to Tier ${res.newLevel ?? ''}! (-${res.cost ?? 0} Cores)`);
+    } catch (err) {
+      onNotice(err instanceof Error ? err.message : 'Cannot upgrade skill.');
+    } finally {
+      setPendingAction(false);
     }
-    setPlayer((prev) => upgradePassiveSkill(prev, skillId).nextState);
-    const slotIdx = equippedIds.indexOf(skillId);
-    if (slotIdx >= 0) {
-      setPulsedSlot({ idx: slotIdx, tick: Date.now() });
-    }
-    const def = getSkillDef(skillId);
-    onNotice(`${def?.name ?? 'Skill'} upgraded to Tier ${res.newLevel}! (-${res.cost} Cores)`);
   };
 
   return (

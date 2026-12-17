@@ -7,7 +7,7 @@ import {
   type PlayerRank,
   type PlayerState,
   type ShadowCard,
-} from './gameState';
+} from './gameState.ts';
 
 export type RoleSlot = 'WARRIOR' | 'SENTINEL' | 'MAGE';
 

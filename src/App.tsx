@@ -11,6 +11,7 @@ import {
   type PlayerState,
   type TelegramWebApp,
 } from './gameState';
+import { authenticateSession, runServerAscensionAction } from './apiClient';
 import {
   ArenaDuelEmblem,
   ArenaShieldSwordsIcon,
@@ -44,8 +45,19 @@ export default function App() {
   const noticeTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
+    let cancelled = false;
     const tgName = initTelegramMiniApp(window.Telegram?.WebApp);
     if (tgName) setPlayer((prev) => ({ ...prev, username: tgName }));
+
+    void authenticateSession()
+      .then((authRes) => {
+        if (!cancelled) {
+          setPlayer(authRes.player);
+        }
+      })
+      .catch(() => {
+        // Silent fallback if backend is unreachable; authenticated actions will prompt if needed
+      });
 
     const preventTouchMove = (e: TouchEvent) => {
       if (!(e.target as HTMLElement | null)?.closest('[data-scrollable="true"]')) {
@@ -54,6 +66,7 @@ export default function App() {
     };
     document.body.addEventListener('touchmove', preventTouchMove, { passive: false });
     return () => {
+      cancelled = true;
       document.body.removeEventListener('touchmove', preventTouchMove);
       if (noticeTimerRef.current !== null) {
         window.clearTimeout(noticeTimerRef.current);
@@ -347,7 +360,12 @@ export default function App() {
             <RankUpEvolutionOverlay
               transition={player.lastRankTransition}
               rp={player.rp}
-              onDismiss={() => setPlayer((prev) => dismissRankTransition(prev))}
+              onDismiss={() => {
+                setPlayer((prev) => dismissRankTransition(prev));
+                void runServerAscensionAction('dismiss-transition')
+                  .then((res) => setPlayer(res.player))
+                  .catch(() => {});
+              }}
             />
           )}
 

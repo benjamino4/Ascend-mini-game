@@ -1,10 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   CARD_FOIL_CATALOG,
-  unsealObsidianPack,
   type OpenedPackResult,
   type PlayerState,
 } from '../gameState';
+import { openServerPack } from '../apiClient';
 import {
   CardBackFoilSvg,
   CardRarityGem,
@@ -35,6 +35,7 @@ export const PackOpenerView: React.FC<{
 
   const timersRef = useRef<number[]>([]);
   const openedRef = useRef<OpenedPackResult | null>(null);
+  const unsealingRef = useRef(false);
   const playerRef = useRef(player);
   const onNoticeRef = useRef(onNotice);
   const setPlayerRef = useRef(setPlayer);
@@ -70,24 +71,25 @@ export const PackOpenerView: React.FC<{
     };
   }, []);
 
-  const rollPackAndOpenState = (): OpenedPackResult | null => {
+  const rollPackAndOpenState = async (): Promise<OpenedPackResult | null> => {
     const current = playerRef.current;
     if (current.cores < 40) {
       onNoticeRef.current('Need 40 Cores to unseal Obsidian Rune Pack.');
       return null;
     }
-    const res = unsealObsidianPack(current, { cost: 40 });
-    if (!res.opened) {
-      onNoticeRef.current(res.error ?? 'Unable to unseal pack.');
+    try {
+      const res = await openServerPack('obsidian-rune-pack');
+      setPlayerRef.current(() => res.player);
+      openedRef.current = res.opened;
+      setOpened(res.opened);
+      setFlipped([false, false]);
+      setBurstReady([false, false]);
+      setCollecting(false);
+      return res.opened;
+    } catch (err) {
+      onNoticeRef.current(err instanceof Error ? err.message : 'Unable to unseal pack.');
       return null;
     }
-    setPlayerRef.current(() => res.nextState);
-    openedRef.current = res.opened;
-    setOpened(res.opened);
-    setFlipped([false, false]);
-    setBurstReady([false, false]);
-    setCollecting(false);
-    return res.opened;
   };
 
   const transitionToRevealStage = () => {
@@ -107,11 +109,16 @@ export const PackOpenerView: React.FC<{
     }, 780);
   };
 
-  const handleUnsealPack = () => {
-    if (stage === 'tearing' || collecting) return;
-    const result = rollPackAndOpenState();
-    if (!result) return;
-    runCssTearSequence();
+  const handleUnsealPack = async () => {
+    if (stage === 'tearing' || collecting || unsealingRef.current) return;
+    unsealingRef.current = true;
+    try {
+      const result = await rollPackAndOpenState();
+      if (!result) return;
+      runCssTearSequence();
+    } finally {
+      unsealingRef.current = false;
+    }
   };
 
   const handleFlipCard = (idx: 0 | 1) => {
